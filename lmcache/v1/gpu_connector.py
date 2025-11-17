@@ -2,7 +2,7 @@
 # Standard
 from typing import List, Optional, Tuple, Union
 import abc
-
+import concurrent.futures
 # Third Party
 import torch
 
@@ -733,6 +733,12 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         self.load_stream = torch.cuda.Stream()
         self.store_stream = torch.cuda.Stream()
 
+        self.thread_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+
+    def __del__(self):
+        if hasattr(self, 'thread_executor'):
+            self.thread_executor.shutdown(wait=True)        
+
     def _lazy_initialize_buffer(self, kv_caches):
         """
         Lazily initialize the GPU buffer allocator if it is not initialized yet.
@@ -892,6 +898,48 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
         logger.debug(f"Finished loading layer {layer_id}")
         yield
 
+    def _offload_layer_in_thread(
+        self,
+        layer_id: int,
+        memory_objs_layer: List[MemoryObj],
+        current_stream: torch.cuda.Stream,
+        starts: List[int],
+        ends: List[int],
+        slot_mapping_full: torch.Tensor,
+        offset: int,
+        slot_mapping: torch.Tensor,
+        tmp_gpu_buffer_obj: Optional[MemoryObj] = None,
+    ):
+        with torch.cuda.stream(self.store_stream):
+            #self.store_stream.wait_stream(current_stream)
+            if self.use_gpu:
+                lmc_ops.single_layer_kv_transfer(
+                    tmp_gpu_buffer_obj.tensor,
+                    self.kvcaches[layer_id],
+                    slot_mapping_full,
+                    True,
+                    True,
+                    self.vllm_two_major,
+                )
+            for start, end, memory_obj in zip(
+                starts, ends, memory_objs_layer, strict=False
+            ):
+                assert memory_obj.tensor is not None
+                if self.use_gpu:
+                    memory_obj.tensor.copy_(
+                        tmp_gpu_buffer_obj.tensor[start - offset : end - offset],
+                        non_blocking=True,
+                    )
+                else:
+                    lmc_ops.single_layer_kv_transfer(
+                        memory_obj.tensor,
+                        self.kvcaches[layer_id],
+                        slot_mapping[start:end],
+                        True,
+                        True,
+                        self.vllm_two_major,
+                    )
+
     @_lmcache_nvtx_annotate
     def batched_from_gpu(
         self,
@@ -963,44 +1011,62 @@ class VLLMPagedMemLayerwiseGPUConnector(GPUConnectorInterface):
 
         offset = starts[0]
         current_stream = torch.cuda.current_stream()
+        layer_futures: List[concurrent.futures.Future] = []
 
-        for layer_id in range(self.num_layers):
-            memory_objs_layer = memory_objs[layer_id]
-            # kvcaches -> gpu_buffer -> memobj
-            with torch.cuda.stream(self.store_stream):
-                self.store_stream.wait_stream(current_stream)
-                if self.use_gpu:
-                    lmc_ops.single_layer_kv_transfer(
-                        tmp_gpu_buffer_obj.tensor,
-                        self.kvcaches[layer_id],
-                        slot_mapping_full,
-                        True,
-                        True,
-                        self.vllm_two_major,
-                    )
-                for start, end, memory_obj in zip(
-                    starts, ends, memory_objs_layer, strict=False
-                ):
-                    assert memory_obj.tensor is not None
-                    if self.use_gpu:
-                        memory_obj.tensor.copy_(
-                            tmp_gpu_buffer_obj.tensor[start - offset : end - offset],
-                            non_blocking=True,
-                        )
-                    else:
-                        lmc_ops.single_layer_kv_transfer(
-                            memory_obj.tensor,
-                            self.kvcaches[layer_id],
-                            slot_mapping[start:end],
-                            True,
-                            True,
-                            self.vllm_two_major,
-                        )
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.num_layers) as executor:
+            for layer_id in range(self.num_layers):
+                memory_objs_layer = memory_objs[layer_id]
+                # kvcaches -> gpu_buffer -> memobj
+                layer_future = executor.submit(
+                    self._offload_layer_in_thread,
+                    layer_id,
+                    memory_objs_layer,
+                    current_stream,
+                    starts,
+                    ends,
+                    slot_mapping_full,
+                    offset,
+                    slot_mapping,
+                    tmp_gpu_buffer_obj,
+                )
+                layer_futures.append(layer_future)
+                # with torch.cuda.stream(self.store_stream):
+                #     self.store_stream.wait_stream(current_stream)
+                #     if self.use_gpu:
+                #         lmc_ops.single_layer_kv_transfer(
+                #             tmp_gpu_buffer_obj.tensor,
+                #             self.kvcaches[layer_id],
+                #             slot_mapping_full,
+                #             True,
+                #             True,
+                #             self.vllm_two_major,
+                #         )
+                #     for start, end, memory_obj in zip(
+                #         starts, ends, memory_objs_layer, strict=False
+                #     ):
+                #         assert memory_obj.tensor is not None
+                #         if self.use_gpu:
+                #             memory_obj.tensor.copy_(
+                #                 tmp_gpu_buffer_obj.tensor[start - offset : end - offset],
+                #                 non_blocking=True,
+                #             )
+                #         else:
+                #             lmc_ops.single_layer_kv_transfer(
+                #                 memory_obj.tensor,
+                #                 self.kvcaches[layer_id],
+                #                 slot_mapping[start:end],
+                #                 True,
+                #                 True,
+                #                 self.vllm_two_major,
+                #             )
 
-            yield
-            if sync:
-                self.store_stream.synchronize()
-            logger.debug(f"Finished offloading layer {layer_id}")
+                yield
+                # Only synchronize on the last layer if sync is True
+                # This avoids blocking the main thread on every layer
+                if sync and layer_id == self.num_layers - 1:
+                    self.store_stream.synchronize()
+                    concurrent.futures.wait(layer_futures)
+                logger.debug(f"Finished offloading layer {layer_id}")
 
         # free the buffer memory
         assert tmp_gpu_buffer_obj is not None
